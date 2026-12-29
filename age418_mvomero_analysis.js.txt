@@ -1,0 +1,149 @@
+// =========================================================================
+// AGE 418 PRACTICAL ASSIGNMENT 2: MVOMERO FARMS (2021 - 2025)
+// Sentinel-2 (8 Indices), Sentinel-1 SAR (Linear Ratios), & CHIRPS Rainfall
+// =========================================================================
+
+// 1. Load Farms Shapefile
+var farms = ee.FeatureCollection('projects/calm-producer-516011-v9/assets/Mvomero_farms_final');
+Map.centerObject(farms, 11);
+Map.addLayer(farms, {color: 'red'}, 'Mvomero Farms (F01-F06)');
+print('Farms Attribute Table:', farms);
+
+// 2. Define Seasonal Windows (Mvomero Bimodal: Masika & Vuli, 2021-2025)
+var seasons = [
+  // Masika (Long Rains: March - June)
+  {year: 2021, season: 'Masika', start: '2021-03-01', end: '2021-06-30'},
+  {year: 2022, season: 'Masika', start: '2022-03-01', end: '2022-06-30'},
+  {year: 2023, season: 'Masika', start: '2023-03-01', end: '2023-06-30'},
+  {year: 2024, season: 'Masika', start: '2024-03-01', end: '2024-06-30'},
+  {year: 2025, season: 'Masika', start: '2025-03-01', end: '2025-06-30'},
+  // Vuli (Short Rains: Oct - Jan of next year, assigned to Year Y)
+  {year: 2021, season: 'Vuli',   start: '2021-10-01', end: '2022-01-31'},
+  {year: 2022, season: 'Vuli',   start: '2022-10-01', end: '2023-01-31'},
+  {year: 2023, season: 'Vuli',   start: '2023-10-01', end: '2024-01-31'},
+  {year: 2024, season: 'Vuli',   start: '2024-10-01', end: '2025-01-31'},
+  {year: 2025, season: 'Vuli',   start: '2025-10-01', end: '2026-01-31'}
+];
+
+// 3. Sentinel-2 Cloud Masking (SCL) & 8 Optical Indices
+function prepS2(image) {
+  var scl = image.select('SCL');
+  // Keep Vegetated (4), Bare Soil (5), Water (6), Unclassified (7)
+  var mask = scl.eq(4).or(scl.eq(5)).or(scl.eq(6)).or(scl.eq(7));
+  
+  // Scale reflectance (0.0001) BEFORE computing indices
+  var sr = image.updateMask(mask).multiply(0.0001);
+  
+  var B2  = sr.select('B2');  // Blue
+  var B3  = sr.select('B3');  // Green
+  var B4  = sr.select('B4');  // Red
+  var B5  = sr.select('B5');  // Red Edge 1 (20m)
+  var B8  = sr.select('B8');  // NIR (10m)
+  var B8A = sr.select('B8A'); // Narrow NIR (20m)
+  var B11 = sr.select('B11'); // SWIR 1 (20m)
+
+  // 5 Required Indices
+  var ndvi = B8.subtract(B4).divide(B8.add(B4)).rename('NDVI');
+  var evi  = B8.subtract(B4).multiply(2.5)
+               .divide(B8.add(B4.multiply(6)).subtract(B2.multiply(7.5)).add(1)).rename('EVI');
+  var savi = B8.subtract(B4).multiply(1.5).divide(B8.add(B4).add(0.5)).rename('SAVI');
+  var ndre = B8A.subtract(B5).divide(B8A.add(B5)).rename('NDRE');
+  var ndmi = B8.subtract(B11).divide(B8.add(B11)).rename('NDMI');
+
+  // 3 Complementary Indices (Chlorophyll, Soil-Adjusted, Leaf/Soil Moisture)
+  var gndvi  = B8.subtract(B3).divide(B8.add(B3)).rename('GNDVI');
+  var msavi2 = B8.multiply(2).add(1)
+                 .subtract(B8.multiply(2).add(1).pow(2).subtract(B8.subtract(B4).multiply(8)).sqrt())
+                 .divide(2).rename('MSAVI2');
+  var lswi   = B8A.subtract(B11).divide(B8A.add(B11)).rename('LSWI');
+
+  return image.addBands([ndvi, evi, savi, ndre, ndmi, gndvi, msavi2, lswi])
+              .select(['NDVI', 'EVI', 'SAVI', 'NDRE', 'NDMI', 'GNDVI', 'MSAVI2', 'LSWI'])
+              .copyProperties(image, ['system:time_start']);
+}
+
+var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(farms)
+  .filterDate('2021-01-01', '2026-02-01')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 80))
+  .map(prepS2);
+
+// 4. Sentinel-1 SAR (Convert dB to Linear Power BEFORE Ratios)
+function prepS1(image) {
+  var vvLin = ee.Image(10).pow(image.select('VV').divide(10)).rename('VV_lin');
+  var vhLin = ee.Image(10).pow(image.select('VH').divide(10)).rename('VH_lin');
+  var vh_vv = vhLin.divide(vvLin).rename('VH_VV_ratio');
+  return image.addBands([vvLin, vhLin, vh_vv])
+              .select(['VV', 'VH', 'VV_lin', 'VH_lin', 'VH_VV_ratio'])
+              .copyProperties(image, ['system:time_start']);
+}
+
+var s1Col = ee.ImageCollection('COPERNICUS/S1_GRD')
+  .filterBounds(farms)
+  .filterDate('2021-01-01', '2026-02-01')
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+  .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+  .map(prepS1);
+
+// 5. CHIRPS Daily Rainfall
+var chirpsCol = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterBounds(farms)
+  .filterDate('2021-01-01', '2026-02-01');
+
+// 6. Seasonal Aggregation (60 Farm x Year x Season Rows)
+var seasonalFeatures = ee.FeatureCollection(seasons.map(function(s) {
+  var s2Season = s2Col.filterDate(s.start, s.end);
+  var s1Season = s1Col.filterDate(s.start, s.end);
+  var rainSum  = chirpsCol.filterDate(s.start, s.end).sum().rename('Rainfall_mm');
+
+  var s2Mean = s2Season.mean();
+  var s2Max  = s2Season.max().select(['NDVI', 'NDMI'], ['NDVI_max', 'NDMI_max']);
+  var s2Obs  = s2Season.select('NDVI').count().rename('S2_valid_obs');
+  
+  var s1Mean = s1Season.mean();
+  var s1Obs  = s1Season.select('VV').count().rename('S1_obs');
+
+  var combinedImg = s2Mean.addBands([s2Max, s2Obs, s1Mean, s1Obs, rainSum]);
+
+  return combinedImg.reduceRegions({
+    collection: farms,
+    reducer: ee.Reducer.mean(),
+    scale: 10
+  }).map(function(f) {
+    return f.set({
+      'Year': s.year,
+      'Season': s.season,
+      'Start_Date': s.start,
+      'End_Date': s.end
+    });
+  });
+})).flatten();
+
+print('Seasonal Summary Preview (First 10 rows):', seasonalFeatures.limit(10));
+
+// 7. Time Series Chart (5-Year NDVI Trajectory per Farm)
+var ndviChart = ui.Chart.image.seriesByRegion({
+  imageCollection: s2Col.select('NDVI'),
+  regions: farms,
+  reducer: ee.Reducer.mean(),
+  band: 'NDVI',
+  scale: 10,
+  xProperty: 'system:time_start',
+  seriesProperty: 'Name'
+}).setOptions({
+  title: '5-Year NDVI Trajectory (2021-2025) - Mvomero Farms',
+  vAxis: {title: 'Mean NDVI'},
+  hAxis: {title: 'Date'},
+  lineWidth: 2,
+  pointSize: 3
+});
+print(ndviChart);
+
+// 8. Export Seasonal Summary CSV to Google Drive
+Export.table.toDrive({
+  collection: seasonalFeatures,
+  description: 'Mvomero_Farm_Season_Summary_2021_2025',
+  fileFormat: 'CSV'
+});
